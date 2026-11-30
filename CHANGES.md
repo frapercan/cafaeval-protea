@@ -514,3 +514,25 @@ and on a 24 000-term × 30 000-protein synthetic corpus.
 Not merged: a Phase C4 prototype made ground-truth / exclude matrices
 sparse too (~1.2 GB more), but the sparse TP-membership gather doubled
 wall-clock, so the time regression outweighed the memory gain.
+
+## 2026-11-30: One parse of the ontology and one read of each prediction file for several calls
+
+A caller that scores one prediction set under several settings (no
+knowledge, limited knowledge and partial knowledge share the ontology, the
+information accretion and the terms of interest) parsed the OBO file, the
+information accretion and the prediction file once per setting. Two optional
+keywords of `cafa_eval` let the calls share them; leaving both out changes
+nothing. Every output is **bit-exact** against parsing afresh
+(`tests/test_parsed_once.py`).
+
+- `parser.py`: `parse_ontology(obo_file, ia, no_orphans)` parses as
+  `cafa_eval` would and computes each graph's ancestor cache once, into a
+  `ParsedOntology`. `ParsedOntology.graphs_for_call(toi_file)` gives a call
+  shallow copies of the graphs with `update_toi` applied to the copies, so
+  the parsed graphs keep the terms of interest they were parsed with.
+- `parser.py`: the vectorised parser's read is `read_prediction_columns`,
+  returning `PredictionColumns`; `pred_parser(..., prediction_columns=)`
+  takes a dict the caller owns and reads a file only when the dict lacks it.
+- `evaluation.py`: `cafa_eval(..., ontology=, prediction_columns=)`. A
+  parsed ontology built from another `obo_file`, `ia` or `no_orphans` is
+  refused with a `ValueError`.
