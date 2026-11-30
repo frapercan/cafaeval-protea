@@ -8,7 +8,7 @@ title: "cafaeval-protea"
 authors:
   - family-names: "Pérez Canales"
     given-names: "Francisco Miguel"
-    email: "frapercan1@alum.us.es"
+    orcid: "https://orcid.org/0009-0008-6422-2303"
 abstract: >-
   Modified fork of CAFA-evaluator-PK providing performance optimizations
   for local iteration. Scoring semantics (Fmax, Smin, weighted variants,
