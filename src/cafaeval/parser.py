@@ -1,6 +1,9 @@
+import copy
 import os
 import time
-from cafaeval.graph import Graph, Prediction, GroundTruth, propagate, propagate_to_coo
+from dataclasses import dataclass
+from typing import Any, NamedTuple, Optional
+from cafaeval.graph import Graph, Prediction, GroundTruth, propagate, propagate_to_coo, _ancestors_csr
 import numpy as np
 from scipy.sparse import csr_matrix
 import logging
@@ -9,6 +12,115 @@ logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 _parser_logger = logging.getLogger("cafaeval.parser")
 _parser_logger.addHandler(logging.NullHandler())
+
+
+@dataclass(frozen=True)
+class ParsedOntology:
+    """An OBO file parsed once, for several ``cafa_eval`` calls on one frame.
+
+    ``cafa_eval`` parses the OBO file and the information accretion on every
+    call, so a caller scoring one prediction set under several settings (no
+    knowledge, limited knowledge and partial knowledge share the ontology, the
+    information accretion and the terms of interest) parsed them once per
+    setting. Built by :func:`parse_ontology` from the arguments ``cafa_eval``
+    parses with; ``cafa_eval(..., ontology=parsed)`` refuses one built from
+    others.
+
+    No call changes the graphs: each call applies its terms of interest to a
+    shallow copy of each graph (:meth:`graphs_for_call`), so the next call
+    starts from the graphs as they were parsed, as a call that parses afresh
+    does.
+    """
+
+    obo_file: str
+    ia: Optional[str]
+    no_orphans: bool
+    graphs: dict
+
+    def parsed_from(self, obo_file, ia, no_orphans) -> bool:
+        """Whether these are the arguments the graphs were parsed with."""
+        return (self.obo_file, self.ia, bool(self.no_orphans)) == (obo_file, ia, bool(no_orphans))
+
+    def graphs_for_call(self, toi_file=None) -> dict:
+        """The graphs one call evaluates on: shallow copies, with the call's terms of interest.
+
+        :func:`update_toi` assigns ``toi`` and ``toi_ia`` and mutates nothing it
+        reads, so the copies share every other attribute with the parsed graphs
+        (the term dictionaries, the DAG arrays, the information accretion and
+        the ancestor cache) and the parsed graphs keep the terms of interest
+        they were parsed with.
+        """
+        graphs = {ns: copy.copy(graph) for ns, graph in self.graphs.items()}
+        if toi_file is not None:
+            graphs = update_toi(graphs, toi_file)
+        return graphs
+
+
+def parse_ontology(obo_file, ia=None, no_orphans=False) -> ParsedOntology:
+    """Parse ``obo_file`` (and ``ia``) as ``cafa_eval`` would, once, for several calls.
+
+    ``ia`` and ``no_orphans`` mean what they mean to ``cafa_eval``. Each
+    graph's transitive ancestors are computed here, once: every call
+    propagates its ground truth with them, and a call's copy of the graph
+    shares them instead of computing its own.
+    """
+    graphs = obo_parser(obo_file, ("is_a", "part_of"), ia, not no_orphans)
+    for graph in graphs.values():
+        _ancestors_csr(graph)
+    return ParsedOntology(obo_file, ia, bool(no_orphans), graphs)
+
+
+class PredictionColumns(NamedTuple):
+    """A prediction file's columns, read once: the distinct proteins and terms, and per row their codes and the score.
+
+    What the vectorised parser reads from the file before it maps anything to a
+    ground truth, so several ground truths can be mapped from one read
+    (:func:`read_prediction_columns`; ``cafa_eval(..., prediction_columns=...)``).
+    Nothing that maps them writes to them.
+    """
+
+    rows: int
+    pid_unique: list
+    tid_unique: list
+    pid_codes: Any
+    tid_codes: Any
+    probs: Any
+
+
+def read_prediction_columns(pred_file) -> PredictionColumns:
+    """Read a prediction file's three columns with pyarrow, as the vectorised parser reads them.
+
+    Raises on any format surprise (non-tsv, wrong column count), so the caller
+    falls back to the line-by-line parser exactly as before.
+    """
+    import pyarrow as pa  # lazy: pyarrow is an optional speed dependency
+    import pyarrow.csv as pc
+
+    tbl = pc.read_csv(
+        pred_file,
+        read_options=pc.ReadOptions(column_names=["pid", "tid", "prob"]),
+        parse_options=pc.ParseOptions(delimiter="\t"),
+        convert_options=pc.ConvertOptions(column_types={
+            "pid": pa.string(),
+            "tid": pa.string(),
+            "prob": pa.float64(),
+        }),
+    )
+    if tbl.num_rows == 0:
+        return PredictionColumns(0, [], [], None, None, None)
+
+    pids_dict = tbl.column("pid").combine_chunks().dictionary_encode()
+    tids_dict = tbl.column("tid").combine_chunks().dictionary_encode()
+    probs_arr = tbl.column("prob").combine_chunks().to_numpy(zero_copy_only=True)
+
+    return PredictionColumns(
+        rows=int(tbl.num_rows),
+        pid_unique=pids_dict.dictionary.to_pylist(),
+        tid_unique=tids_dict.dictionary.to_pylist(),
+        pid_codes=pids_dict.indices.to_numpy(zero_copy_only=False),
+        tid_codes=tids_dict.indices.to_numpy(zero_copy_only=False),
+        probs=probs_arr,
+    )
 
 
 def obo_parser(obo_file, valid_rel=("is_a", "part_of"), ia_file=None, orphans=True):
@@ -235,7 +347,7 @@ def _pred_parser_legacy(pred_file, ontologies, gts, ns_dict, term_index, ids,
                                 row_nnz[ns][i] += 1
 
 
-def _pred_parser_vectorised(pred_file, ontologies, gts, ns_dict, term_index,
+def _pred_parser_vectorised(columns, ontologies, gts, ns_dict, term_index,
                             ids, pred_coo, replaced):
     """PyArrow-backed bulk parser for the common case (no ``max_terms`` cap).
 
@@ -251,33 +363,19 @@ def _pred_parser_vectorised(pred_file, ontologies, gts, ns_dict, term_index,
        sort + ``np.maximum.reduceat`` group-max + scatter as the sparse
        propagation kernel.
 
-    Raises on any format surprise (non-tsv, wrong column count) so the
-    caller can fall back to :func:`_pred_parser_legacy`.
+    Steps 1 and 2 are :func:`read_prediction_columns`, whose result
+    ``columns`` is, so one read serves every ground truth it is mapped to.
+    Raises on any format surprise so the caller can fall back to
+    :func:`_pred_parser_legacy`.
     """
-    import pyarrow as pa  # lazy: pyarrow is an optional speed dependency
-    import pyarrow.csv as pc
-
-    tbl = pc.read_csv(
-        pred_file,
-        read_options=pc.ReadOptions(column_names=["pid", "tid", "prob"]),
-        parse_options=pc.ParseOptions(delimiter="\t"),
-        convert_options=pc.ConvertOptions(column_types={
-            "pid": pa.string(),
-            "tid": pa.string(),
-            "prob": pa.float64(),
-        }),
-    )
-    if tbl.num_rows == 0:
+    if columns.rows == 0:
         return
 
-    pids_dict = tbl.column("pid").combine_chunks().dictionary_encode()
-    tids_dict = tbl.column("tid").combine_chunks().dictionary_encode()
-    probs_arr = tbl.column("prob").combine_chunks().to_numpy(zero_copy_only=True)
-
-    pid_unique = pids_dict.dictionary.to_pylist()
-    tid_unique = tids_dict.dictionary.to_pylist()
-    pid_codes = pids_dict.indices.to_numpy(zero_copy_only=False)
-    tid_codes = tids_dict.indices.to_numpy(zero_copy_only=False)
+    pid_unique = columns.pid_unique
+    tid_unique = columns.tid_unique
+    pid_codes = columns.pid_codes
+    tid_codes = columns.tid_codes
+    probs_arr = columns.probs
 
     ns_list = list(gts.keys())
     ns_to_idx = {ns: i for i, ns in enumerate(ns_list)}
@@ -415,11 +513,18 @@ def _pred_parser_vectorised(pred_file, ontologies, gts, ns_dict, term_index,
                 ids[ns][inv_ids[r]] = r
 
 
-def pred_parser(pred_file, ontologies, gts, prop_mode, max_terms=None, n_cpu=0):
+def pred_parser(pred_file, ontologies, gts, prop_mode, max_terms=None, n_cpu=0,
+                prediction_columns=None):
     """
     Parse a prediction file and returns a list of prediction objects, one for each namespace.
     If a predicted is predicted multiple times for the same target, it stores the max.
     This is the slow step if the input file is huge, ca. 1 minute for 5GB input on SSD disk.
+
+    ``prediction_columns``, a dict the caller owns, keeps each file's columns as
+    the vectorised parser reads them (:func:`read_prediction_columns`), by
+    path: a file it already holds is not read again, and one it lacks is read
+    and added. Only the vectorised parser reads it; a ``max_terms`` cap, or a
+    file that parser refuses, is parsed line by line from disk as before.
     """
     ids = {}
     pred_coo = {}   # {ns: (rows, cols, vals)} — sparse; no dense (n_prot x n_terms) is built
@@ -444,8 +549,13 @@ def pred_parser(pred_file, ontologies, gts, prop_mode, max_terms=None, n_cpu=0):
     used_fast_path = False
     if fast_path:
         try:
+            columns = None if prediction_columns is None else prediction_columns.get(pred_file)
+            if columns is None:
+                columns = read_prediction_columns(pred_file)
+                if prediction_columns is not None:
+                    prediction_columns[pred_file] = columns
             _pred_parser_vectorised(
-                pred_file, ontologies, gts, ns_dict, term_index,
+                columns, ontologies, gts, ns_dict, term_index,
                 ids, pred_coo, replaced,
             )
             used_fast_path = True

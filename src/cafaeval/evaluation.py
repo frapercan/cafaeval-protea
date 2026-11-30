@@ -905,7 +905,21 @@ def evaluate_prediction(prediction, gt, ontologies, tau_arr, gt_exclude=None, no
 
 def cafa_eval(obo_file, pred_dir, gt_file, ia=None, no_orphans=False, norm='cafa', prop='max',
               exclude=None, toi_file=None, max_terms=None, th_step=0.01, n_cpu=1, weighted_only=False,
-              per_protein_sink=None):
+              per_protein_sink=None, ontology=None, prediction_columns=None):
+    """Evaluate every prediction file under ``pred_dir`` against ``gt_file``.
+
+    Two optional keywords let several calls on one frame share what each would
+    parse again; leaving both out changes nothing.
+
+    ``ontology`` is a :class:`~cafaeval.parser.ParsedOntology` built by
+    :func:`~cafaeval.parser.parse_ontology` from this call's ``obo_file``,
+    ``ia`` and ``no_orphans`` (one built from others is refused): the OBO file
+    and the information accretion are not read again, and ``toi_file`` is
+    applied to a copy of each graph, so the parsed graphs serve the next call
+    unchanged. ``prediction_columns`` is a dict the caller owns, passed to
+    :func:`~cafaeval.parser.pred_parser`: each prediction file is read once
+    across the calls given the same dict.
+    """
     t_total = time.time()
     _eval_logger.info(
         f"cafa_eval start: norm={norm} prop={prop} th_step={th_step} "
@@ -921,9 +935,18 @@ def cafa_eval(obo_file, pred_dir, gt_file, ia=None, no_orphans=False, norm='cafa
 
     # Parse the OBO file and creates a different graphs for each namespace
     t_obo = time.time()
-    ontologies = obo_parser(obo_file, ("is_a", "part_of"), ia, not no_orphans)
-    if toi_file is not None:
-        ontologies = update_toi(ontologies, toi_file)
+    if ontology is None:
+        ontologies = obo_parser(obo_file, ("is_a", "part_of"), ia, not no_orphans)
+        if toi_file is not None:
+            ontologies = update_toi(ontologies, toi_file)
+    else:
+        if not ontology.parsed_from(obo_file, ia, no_orphans):
+            raise ValueError(
+                f"the parsed ontology was parsed from obo_file={ontology.obo_file!r}, "
+                f"ia={ontology.ia!r}, no_orphans={ontology.no_orphans!r}, and this call "
+                f"evaluates obo_file={obo_file!r}, ia={ia!r}, no_orphans={no_orphans!r}"
+            )
+        ontologies = ontology.graphs_for_call(toi_file)
     _eval_logger.info(
         f"obo parsed: {len(ontologies)} namespaces, n_tau={len(tau_arr)} "
         f"({time.time() - t_obo:.2f}s)",
@@ -965,7 +988,8 @@ def cafa_eval(obo_file, pred_dir, gt_file, ia=None, no_orphans=False, norm='cafa
         basename = os.path.basename(file_name)
         t_file = time.time()
         t_parse = time.time()
-        prediction = pred_parser(file_name, ontologies, gt, prop, max_terms, n_cpu)
+        prediction = pred_parser(file_name, ontologies, gt, prop, max_terms, n_cpu,
+                                 prediction_columns=prediction_columns)
         if not prediction:
             logger.warning("Prediction: {}, not evaluated".format(file_name))
             _eval_logger.warning(
